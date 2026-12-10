@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Literal, Optional
 
 import bcrypt
-from fastapi import HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -114,6 +114,15 @@ async def get_current_principal(request: Request) -> Principal:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="not authenticated")
     finally:
         await session_gen.aclose()  # type: ignore[attr-defined]
+
+
+async def require_board_user(
+    principal: Principal = Depends(get_current_principal),
+) -> Principal:
+    """The human board is not an alternate API for agent tokens."""
+    if not principal.is_user:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "user session required")
+    return principal
 
 
 async def _get_request_session(request: Request):

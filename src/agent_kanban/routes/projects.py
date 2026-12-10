@@ -47,6 +47,8 @@ async def patch_project(
     session: AsyncSession = Depends(get_session),
     principal: Principal = Depends(get_current_principal),
 ):
+    if not (principal.is_user and principal.is_admin):
+        raise HTTPException(403, "admin required")
     try:
         return await update_project(session, project_id, data)
     except ValueError:

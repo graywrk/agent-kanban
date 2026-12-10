@@ -4,7 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_kanban.auth import Principal, get_current_principal
+from agent_kanban.auth import Principal, require_board_user
 from agent_kanban.db import get_session
 from agent_kanban.models import TaskStatus
 from agent_kanban.schemas import TaskCreate, TaskRead, TaskUpdate
@@ -19,7 +19,7 @@ async def get_tasks(
     tags_any: Optional[str] = None,
     project_id: Optional[int] = None,
     session: AsyncSession = Depends(get_session),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_board_user),
 ):
     tags = tags_any.split(",") if tags_any else None
     return await list_tasks(session, status, tags, project_id=project_id)
@@ -29,7 +29,7 @@ async def get_tasks(
 async def post_task(
     data: TaskCreate,
     session: AsyncSession = Depends(get_session),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_board_user),
 ):
     # created_by is always the authenticated principal, never client-supplied.
     data.created_by = principal.agent_name
@@ -40,7 +40,7 @@ async def post_task(
 async def get_one(
     task_id: int,
     session: AsyncSession = Depends(get_session),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_board_user),
 ):
     try:
         return await get_task(session, task_id)
@@ -53,7 +53,7 @@ async def patch_task(
     task_id: int,
     data: TaskUpdate,
     session: AsyncSession = Depends(get_session),
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_board_user),
 ):
     try:
         return await update_task(session, task_id, data)

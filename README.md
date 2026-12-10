@@ -160,6 +160,10 @@ The board requires authentication. Two kinds of principals:
 - **Users** (humans): log in with username + password via the web UI. Sessions are signed cookies.
 - **Tokens** (agents): opaque bearer tokens, managed in the Admin panel. Each token is bound to an `agent_name`.
 
+Agent tokens use MCP for board operations. Board tasks, comments, progress,
+artifact downloads and WebSocket tickets require a signed-in user session.
+Editing project settings requires a board admin.
+
 ### First run
 
 On first startup with an empty database, the UI shows a setup screen: choose an admin username + password (8+ chars) and submit. Alternatively, set `AGENT_KANBAN_BOOTSTRAP_ADMIN_PASSWORD` to create the admin headlessly (for automation). After setup, log in and go to Admin → Tokens to mint tokens for your agents.

@@ -316,11 +316,11 @@ def create_mcp() -> FastMCP:
 
     @mcp.tool()
     async def get_task(task_id: int) -> Optional[dict]:
-        """Fetch a single task by id. Returns null if not found."""
-        await _require_any_principal()
+        """Fetch a visible task by ID. Returns null if absent or assigned elsewhere."""
+        principal = await _require_any_principal()
         async with session() as s:
             try:
-                task = await svc_get_task(s, task_id)
+                task = await svc_get_task(s, task_id, agent=principal.agent_name)
             except ValueError:
                 return None
             return _task_to_dict(task)
@@ -392,7 +392,7 @@ def create_mcp() -> FastMCP:
             if v is not None
         }
         async with session() as s:
-            task = await svc_get_task(s, task_id)
+            task = await svc_get_task(s, task_id, agent=agent)
             if task.claimed_by != agent:
                 raise PermissionError(
                     f"task {task_id} is claimed by {task.claimed_by!r}, not {agent!r}"
@@ -447,21 +447,21 @@ def create_mcp() -> FastMCP:
     async def list_progress(
         task_id: int, since_id: Optional[int] = None
     ) -> list[dict]:
-        """List progress events for a task, oldest first.
+        """List progress events for a visible task, oldest first.
 
         since_id: only events with id > since_id (pagination for polling agents).
         """
-        await _require_any_principal()
+        principal = await _require_any_principal()
         async with session() as s:
-            events = await svc_list_progress(s, task_id, since_id)
+            events = await svc_list_progress(s, task_id, since_id, agent=principal.agent_name)
             return [_progress_to_dict(e) for e in events]
 
     @mcp.tool()
     async def list_artifacts(task_id: int) -> list[dict]:
-        """List registered artifact files for a task."""
-        await _require_any_principal()
+        """List registered artifact files for a visible task."""
+        principal = await _require_any_principal()
         async with session() as s:
-            artifacts = await svc_list_artifacts(s, task_id)
+            artifacts = await svc_list_artifacts(s, task_id, agent=principal.agent_name)
             return [_artifact_to_dict(a) for a in artifacts]
 
     @mcp.tool()
@@ -539,7 +539,9 @@ def create_mcp() -> FastMCP:
         # (which never actually call this tool), the original agent arg applies.
         mark_seen_by = principal.agent_name if principal.is_token else agent
         async with session() as s:
-            comments = await svc_list_comments(s, task_id, since_id, mark_seen_by)
+            comments = await svc_list_comments(
+                s, task_id, since_id, mark_seen_by, agent=principal.agent_name
+            )
             return [
                 {
                     "id": c.id,
@@ -556,6 +558,7 @@ def create_mcp() -> FastMCP:
         """Post a comment authored by the calling agent."""
         await _require_matching_agent(agent)
         async with session() as s:
+            await svc_get_task(s, task_id, agent=agent)
             c = await svc_post_comment(s, task_id, agent, content)
             return {"id": c.id, "created_at": c.created_at.isoformat()}
 

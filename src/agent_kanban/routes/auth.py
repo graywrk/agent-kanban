@@ -12,6 +12,7 @@ from agent_kanban.auth import (
     get_current_principal,
     hash_password,
     hash_token,
+    require_board_user,
     verify_password,
 )
 from agent_kanban.db import get_session
@@ -93,11 +94,11 @@ async def me(principal: Principal = Depends(get_current_principal)):
 # ---- WebSocket ticket (authed) ----
 @router.post("/ws-ticket")
 @limiter.limit("30/minute")
-async def ws_ticket(request: Request, principal: Principal = Depends(get_current_principal)):
+async def ws_ticket(request: Request, principal: Principal = Depends(require_board_user)):
     """Mint a single-use ticket for WebSocket authentication.
 
     The WS cannot set Authorization headers (browser limitation), so for
-    cross-origin WS the frontend posts this endpoint (cookie/bearer authed)
+    cross-origin WS the frontend posts this endpoint (authenticated user session)
     and connects the socket with ?ticket=<nonce>. The nonce is single-use
     and expires in 60s, so it never leaks the bearer into proxy logs.
     """

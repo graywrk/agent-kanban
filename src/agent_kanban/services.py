@@ -154,8 +154,12 @@ async def list_tasks(
     return list(tasks)
 
 
-async def get_task(session: AsyncSession, task_id: int) -> Task:
-    task = await session.get(Task, task_id)
+async def get_task(session: AsyncSession, task_id: int, agent: Optional[str] = None) -> Task:
+    stmt = select(Task).where(Task.id == task_id)
+    visibility = _assigned_to_or_open(agent)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    task = (await session.execute(stmt)).scalar_one_or_none()
     if task is None:
         raise ValueError(f"task {task_id} not found")
     return task
@@ -210,7 +214,7 @@ async def claim_task(session: AsyncSession, task_id: int, agent: str) -> ClaimRe
     # Atomic conditional update: only flips if status is still READY.
     stmt = (
         update(Task)
-        .where(Task.id == task_id, Task.status == TaskStatus.READY)
+        .where(Task.id == task_id, Task.status == TaskStatus.READY, _assigned_to_or_open(agent))
         .values(
             status=TaskStatus.IN_PROGRESS,
             claimed_by=agent,
@@ -238,29 +242,58 @@ async def claim_task(session: AsyncSession, task_id: int, agent: str) -> ClaimRe
     return ClaimResult(ok=True, task=_to_task_read(task))
 
 
-async def release_task(session: AsyncSession, task_id: int, agent: str) -> Task:
-    """Give a claimed task back to the ready pool. The claiming agent unclaims:
-    status to ready, claim fields cleared. Other agents can then claim it."""
-    task = await get_task(session, task_id)
+_ACTIVE_CLAIM_STATES = (TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED, TaskStatus.REVIEW)
+
+
+async def _transition_claimed_task(
+    session: AsyncSession,
+    task: Task,
+    agent: str,
+    target: TaskStatus,
+    *,
+    clear_claim: bool = False,
+) -> Task:
+    """Change status only if the observed claim and task state still hold."""
     _check_claimer(task, agent)
-    task.status = TaskStatus.READY
-    task.claimed_by = None
-    task.claimed_at = None
-    task.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    if task.status not in _ACTIVE_CLAIM_STATES:
+        raise ValueError("task does not have an active claim")
+    changes = {"status": target, "updated_at": datetime.now(UTC).replace(tzinfo=None)}
+    if clear_claim:
+        changes.update(claimed_by=None, claimed_at=None)
+    stmt = (
+        update(Task)
+        .where(
+            Task.id == task.id,
+            Task.claimed_by == agent,
+            Task.status == task.status,
+            Task.claimed_at.is_not_distinct_from(task.claimed_at),
+            Task.updated_at == task.updated_at,
+            _assigned_to_or_open(agent),
+        )
+        .values(**changes)
+        .returning(Task)
+    )
+    result = await session.execute(stmt, execution_options={"populate_existing": True})
+    updated = result.scalar_one_or_none()
+    if updated is None:
+        raise ValueError("task changed; reload it before retrying")
+    return updated
+
+
+async def release_task(session: AsyncSession, task_id: int, agent: str) -> Task:
+    """Give an actively claimed task back to the ready pool."""
+    task = await get_task(session, task_id)
+    task = await _transition_claimed_task(session, task, agent, TaskStatus.READY, clear_claim=True)
     await session.commit()
-    await session.refresh(task)
     await _publish_task_event("board", "task_released", task)
     return task
 
 
 async def cancel_task(session: AsyncSession, task_id: int, agent: str) -> Task:
-    """Cancel a claimed task (the MCP mirror of the UI cancel button)."""
+    """Cancel an actively claimed task."""
     task = await get_task(session, task_id)
-    _check_claimer(task, agent)
-    task.status = TaskStatus.CANCELLED
-    task.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    task = await _transition_claimed_task(session, task, agent, TaskStatus.CANCELLED)
     await session.commit()
-    await session.refresh(task)
     await _publish_task_event("board", "task_cancelled", task)
     return task
 
@@ -295,8 +328,7 @@ async def post_progress(
     if data.kind.value == "status_change" and data.status:
         payload["status"] = data.status
         if data.status.get("to") == "blocked":
-            task.status = TaskStatus.BLOCKED
-            task.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            task = await _transition_claimed_task(session, task, data.agent, TaskStatus.BLOCKED)
             blocked = True
     ev = ProgressEvent(
         task_id=task_id,
@@ -325,9 +357,7 @@ async def complete_task(
     session: AsyncSession, task_id: int, agent: str, summary: Optional[str] = None
 ) -> Task:
     task = await get_task(session, task_id)
-    _check_claimer(task, agent)
-    task.status = TaskStatus.DONE
-    task.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    task = await _transition_claimed_task(session, task, agent, TaskStatus.DONE)
     if summary:
         session.add(
             ProgressEvent(
@@ -408,9 +438,7 @@ async def request_review(
     session: AsyncSession, task_id: int, agent: str, summary: Optional[str] = None
 ) -> Task:
     task = await get_task(session, task_id)
-    _check_claimer(task, agent)
-    task.status = TaskStatus.REVIEW
-    task.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    task = await _transition_claimed_task(session, task, agent, TaskStatus.REVIEW)
     if summary:
         session.add(
             ProgressEvent(
@@ -465,8 +493,12 @@ async def list_comments(
     task_id: int,
     since_id: Optional[int],
     mark_seen_by: Optional[str],
+    agent: Optional[str] = None,
 ) -> list[Comment]:
     stmt = select(Comment).where(Comment.task_id == task_id)
+    visibility = _assigned_to_or_open(agent)
+    if visibility is not None:
+        stmt = stmt.join(Task, Task.id == Comment.task_id).where(visibility)
     if since_id is not None:
         stmt = stmt.where(Comment.id > since_id)
     # Unseen first.
@@ -585,13 +617,19 @@ async def update_project(
 
 # ---- Progress / Artifact reads (shared by REST and MCP) ----
 async def list_progress_events(
-    session: AsyncSession, task_id: int, since_id: Optional[int] = None
+    session: AsyncSession,
+    task_id: int,
+    since_id: Optional[int] = None,
+    agent: Optional[str] = None,
 ) -> list[ProgressEvent]:
     stmt = (
         select(ProgressEvent)
         .where(ProgressEvent.task_id == task_id)
         .order_by(ProgressEvent.created_at, ProgressEvent.id)
     )
+    visibility = _assigned_to_or_open(agent)
+    if visibility is not None:
+        stmt = stmt.join(Task, Task.id == ProgressEvent.task_id).where(visibility)
     if since_id is not None:
         stmt = stmt.where(ProgressEvent.id > since_id)
     result = await session.execute(stmt)
@@ -599,9 +637,11 @@ async def list_progress_events(
 
 
 async def list_artifacts_for_task(
-    session: AsyncSession, task_id: int
+    session: AsyncSession, task_id: int, agent: Optional[str] = None
 ) -> list[Artifact]:
-    result = await session.execute(
-        select(Artifact).where(Artifact.task_id == task_id).order_by(Artifact.id)
-    )
+    stmt = select(Artifact).where(Artifact.task_id == task_id).order_by(Artifact.id)
+    visibility = _assigned_to_or_open(agent)
+    if visibility is not None:
+        stmt = stmt.join(Task, Task.id == Artifact.task_id).where(visibility)
+    result = await session.execute(stmt)
     return list(result.scalars())

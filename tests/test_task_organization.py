@@ -4,10 +4,10 @@ projects, progress/artifact reads) and the project PATCH route.
 """
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from agent_kanban import mcp_server
 from agent_kanban.mcp_server import mcp
-from agent_kanban.models import Task, TaskPriority, TaskStatus
+from agent_kanban.models import Artifact, Comment, ProgressEvent, Task, TaskPriority, TaskStatus
 from agent_kanban.schemas import TaskCreate
 from agent_kanban.services import (
     cancel_task,
@@ -75,9 +75,9 @@ async def test_next_task_priority_order_beats_age(session):
 async def test_next_task_prefers_matching_agent_then_neutral(session):
     """Preference rank: match first, then neutral, then mismatched. None of
     the three groups hide behind another."""
-    mismatch = await _make_task(session, "wants hermes", preferred_model="hermes")
-    neutral = await _make_task(session, "neutral")
-    match = await _make_task(session, "wants codex", preferred_model="codex")
+    await _make_task(session, "wants hermes", preferred_model="hermes")
+    await _make_task(session, "neutral")
+    await _make_task(session, "wants codex", preferred_model="codex")
     order = []
     for _ in range(3):
         t = await get_next_task(session, None, None, None, agent="codex")
@@ -148,6 +148,35 @@ async def test_cancel_task_rejects_non_claimer(session):
     await session.commit()
     with pytest.raises(PermissionError):
         await cancel_task(session, task.id, "hermes")
+
+
+async def test_status_change_does_not_overwrite_newer_release(session):
+    task = await _make_task(session, "t", status=TaskStatus.IN_PROGRESS)
+    task.claimed_by = "codex"
+    await session.commit()
+    task_id = task.id
+
+    factory = async_sessionmaker(session.bind, expire_on_commit=False)
+    async with factory() as other:
+        await release_task(other, task_id, "codex")
+
+    # The first session still holds the previous version of the ORM row.
+    with pytest.raises((ValueError, PermissionError)):
+        await cancel_task(session, task_id, "codex")
+    await session.refresh(task)
+    assert task.status == TaskStatus.READY
+    assert task.claimed_by is None
+
+
+@pytest.mark.parametrize("transition", [release_task, cancel_task])
+async def test_terminal_task_status_is_preserved(session, transition):
+    task = await _make_task(session, "done", status=TaskStatus.DONE)
+    task.claimed_by = "codex"
+    await session.commit()
+    with pytest.raises(ValueError, match="active claim"):
+        await transition(session, task.id, "codex")
+    await session.refresh(task)
+    assert task.status == TaskStatus.DONE
 
 
 # ---- MCP create_task / update_task ----
@@ -274,6 +303,26 @@ async def test_mcp_list_tasks_project_filter(session):
     assert [t["title"] for t in listed] == ["in project"]
 
 
+@pytest.mark.parametrize("assignment", [None, "codex", "hermes"])
+async def test_mcp_task_read_tools_share_assignment_policy(session, assignment):
+    task = await _make_task(session, "assigned task", assigned_to=assignment)
+    comment = Comment(task_id=task.id, author="user", content="note")
+    session.add_all([
+        ProgressEvent(task_id=task.id, agent="codex", kind="text", payload={"content": "note"}),
+        Artifact(task_id=task.id, kind="log", path="/example/result.log"),
+        comment,
+    ])
+    await session.commit()
+    allowed = assignment in (None, "codex")
+    args = {"task_id": task.id}
+    assert bool(_to_dict(await mcp.call_tool("get_task", args))) == allowed
+    for tool in ("list_progress", "list_artifacts", "get_comments"):
+        rows = _to_dict(await mcp.call_tool(tool, args))
+        assert len(rows) == int(allowed)
+    await session.refresh(comment)
+    assert comment.seen_by_agent == allowed
+
+
 # ---- REST ----
 
 
@@ -316,3 +365,23 @@ async def test_rest_list_tasks_project_id_filter(authed_client, session):
     assert res.status_code == 200
     titles = [t["title"] for t in res.json()]
     assert titles == ["mine"]
+
+
+async def test_board_routes_require_user_session(authed_client):
+    from agent_kanban.server import create_app
+
+    resp = await authed_client.post("/api/tokens", json={"agent_name": "codex"})
+    assert resp.status_code == 201, resp.text
+    headers = {"Authorization": f"Bearer {resp.json()['token']}"}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app()), base_url="http://test", headers=headers,
+    ) as agent:
+        assert (await agent.get("/api/me")).status_code == 200
+        for path in (
+            "/api/tasks", "/api/tasks/1", "/api/tasks/1/progress", "/api/progress/last",
+            "/api/tasks/1/comments", "/api/artifacts/1/content",
+        ):
+            assert (await agent.get(path)).status_code == 403
+        assert (await agent.post("/api/ws-ticket")).status_code == 403
+        assert (await agent.patch("/api/projects/1", json={"name": "new"})).status_code == 403
